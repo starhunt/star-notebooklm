@@ -424,18 +424,8 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
       new import_obsidian.Notice(t("notice.noActiveNote"));
       return;
     }
-    await this.openNotebookLMView();
-    const view = this.getNotebookLMView();
-    if (view && view.webview) {
-      new import_obsidian.Notice(t("notice.fetchingNotebooks"));
-      view.webview.loadURL("https://notebooklm.google.com");
-      setTimeout(async () => {
-        const notebooks = await this.getNotebooksFromWebview();
-        this.showNotebookModal(note, notebooks);
-      }, 3e3);
-    } else {
-      this.showNotebookModal(note, []);
-    }
+    const notebooks = await this.prepareAndFetchNotebooks(t("notice.fetchingNotebooks"));
+    this.showNotebookModal(note, notebooks);
   }
   // 노트북 선택 모달 표시
   async showNotebookSelectModal(note) {
@@ -498,36 +488,292 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
   }
   async sendFileToQueue(file) {
     const note = await this.getFileContent(file);
-    await this.openNotebookLMView();
-    const view = this.getNotebookLMView();
-    if (view && view.webview) {
-      new import_obsidian.Notice(t("notice.fetchingNotebooks"));
-      view.webview.loadURL("https://notebooklm.google.com");
-      setTimeout(async () => {
-        const notebooks = await this.getNotebooksFromWebview();
-        this.showNotebookModal(note, notebooks);
-      }, 3e3);
-    } else {
-      this.showNotebookModal(note, []);
-    }
+    const notebooks = await this.prepareAndFetchNotebooks(t("notice.fetchingNotebooks"));
+    this.showNotebookModal(note, notebooks);
   }
   // 다중 파일 대기열에 추가 (배치 전송)
   async sendFilesToQueue(files) {
     const notes = await Promise.all(
       files.map((file) => this.getFileContent(file))
     );
+    const notebooks = await this.prepareAndFetchNotebooks(t("notice.preparingNotes", { count: notes.length }));
+    this.showBatchNotebookModal(notes, notebooks);
+  }
+  isRealNotebookId(id) {
+    return Boolean(id && !/^(row|projectbtn)-/.test(id));
+  }
+  async waitForWebviewPageReady(view, timeoutMs = 8e3) {
+    if (!view.webview)
+      return;
+    await view.waitForDomReady(timeoutMs);
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const ready = await view.webview.executeJavaScript(`
+					(function() {
+						if (document.readyState !== 'complete') return false;
+						if (window.WIZ_global_data && window.WIZ_global_data.SNlM0e) return true;
+						var scripts = document.querySelectorAll('script');
+						for (var i = 0; i < scripts.length; i++) {
+							if ((scripts[i].textContent || '').indexOf('"SNlM0e":"') !== -1) return true;
+						}
+						return Boolean(
+							document.querySelector('table.project-table, project-button.project-button, a[href*="/notebook/"]')
+						);
+					})();
+				`);
+        if (ready)
+          return;
+      } catch (e) {
+      }
+      await this.delay(300);
+    }
+  }
+  async prepareAndFetchNotebooks(noticeText) {
     await this.openNotebookLMView();
     const view = this.getNotebookLMView();
-    if (view && view.webview) {
-      new import_obsidian.Notice(t("notice.preparingNotes", { count: notes.length }));
-      view.webview.loadURL("https://notebooklm.google.com");
-      setTimeout(async () => {
-        const notebooks = await this.getNotebooksFromWebview();
-        this.showBatchNotebookModal(notes, notebooks);
-      }, 3e3);
-    } else {
-      this.showBatchNotebookModal(notes, []);
+    if (!view || !view.webview) {
+      return [];
     }
+    new import_obsidian.Notice(noticeText);
+    await view.waitForDomReady(8e3);
+    let currentUrl = "";
+    try {
+      currentUrl = view.webview.getURL() || "";
+    } catch (e) {
+      currentUrl = "";
+    }
+    if (currentUrl.includes("accounts.google.com")) {
+      return [];
+    }
+    if (currentUrl.startsWith("https://notebooklm.google.com")) {
+      await this.waitForWebviewPageReady(view, 5e3);
+      try {
+        const rpcNotebooks = await this.getNotebooksViaRPC(view);
+        if (rpcNotebooks.length > 0) {
+          return rpcNotebooks;
+        }
+      } catch (e) {
+      }
+      let pathname = "";
+      try {
+        pathname = new URL(currentUrl).pathname;
+      } catch (e) {
+        pathname = "";
+      }
+      if (pathname !== "/" && pathname !== "") {
+        view.webview.loadURL("https://notebooklm.google.com");
+        await this.waitForWebviewPageReady(view, 8e3);
+        return await this.getNotebooksFromWebview();
+      }
+      try {
+        return await this.getNotebooksViaDOM(view);
+      } catch (error) {
+        console.error("[Star NotebookLM] DOM \uB178\uD2B8\uBD81 \uBAA9\uB85D\uB3C4 \uC2E4\uD328:", error);
+        return [];
+      }
+    }
+    view.webview.loadURL("https://notebooklm.google.com");
+    await this.waitForWebviewPageReady(view, 8e3);
+    return await this.getNotebooksFromWebview();
+  }
+  async waitForNotebookNavigation(view, expectedId, timeoutMs = 1e4) {
+    if (!view.webview)
+      return null;
+    const checkScript = `
+			(function() {
+				var match = window.location.pathname.match(/\\/notebook\\/([^/]+)/);
+				var notebookId = match ? match[1] : null;
+				var hasAtToken = Boolean(window.WIZ_global_data && window.WIZ_global_data.SNlM0e);
+				if (!hasAtToken) {
+					var scripts = document.querySelectorAll('script');
+					for (var i = 0; i < scripts.length; i++) {
+						if ((scripts[i].textContent || '').indexOf('"SNlM0e":"') !== -1) {
+							hasAtToken = true;
+							break;
+						}
+					}
+				}
+				return {
+					notebookId: notebookId,
+					hasAtToken: hasAtToken,
+					readyState: document.readyState
+				};
+			})();
+		`;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const state = await view.webview.executeJavaScript(checkScript);
+        if (state && state.notebookId) {
+          const idMatches = !expectedId || state.notebookId === expectedId;
+          if (idMatches && (state.hasAtToken || state.readyState === "complete")) {
+            return state.notebookId;
+          }
+        }
+      } catch (e) {
+      }
+      await this.delay(300);
+    }
+    try {
+      const finalState = await view.webview.executeJavaScript(checkScript);
+      return (finalState == null ? void 0 : finalState.notebookId) || null;
+    } catch (e) {
+      return null;
+    }
+  }
+  async navigateToNotebook(view, selected) {
+    if (!view.webview)
+      return null;
+    const knownId = this.isRealNotebookId(selected.id) ? selected.id : null;
+    if (selected.url) {
+      let alreadyThere = false;
+      if (knownId) {
+        try {
+          const currentUrl = view.webview.getURL() || "";
+          alreadyThere = currentUrl.includes(`/notebook/${knownId}`);
+        } catch (e) {
+          alreadyThere = false;
+        }
+      }
+      if (!alreadyThere) {
+        view.webview.loadURL(selected.url);
+      }
+      const navigatedId2 = await this.waitForNotebookNavigation(view, knownId, 1e4);
+      return navigatedId2 || knownId;
+    }
+    const clickResult = await view.webview.executeJavaScript(`
+			(function() {
+				var targetTitle = ${JSON.stringify(selected.title)}.replace(/\\s+/g, ' ').trim();
+				var viewType = ${JSON.stringify(selected.viewType || "table")};
+
+				function normalize(str) {
+					return (str || '').replace(/\\s+/g, ' ').trim();
+				}
+
+				function dispatchClick(el) {
+					if (!el) return false;
+					if (typeof el.click === 'function') {
+						el.click();
+					} else {
+						el.dispatchEvent(new MouseEvent('click', {
+							bubbles: true,
+							cancelable: true,
+							view: window
+						}));
+					}
+					return true;
+				}
+
+				function clickContainer(container, fallbackEl, method) {
+					var selector = method === 'table'
+						? 'a[href*="/notebook/"]'
+						: 'a[href*="/notebook/"], .primary-action-button, mat-card.project-button-card';
+					var target = (container && container.querySelector(selector))
+						|| container
+						|| fallbackEl;
+					dispatchClick(target);
+					return { success: true, method: method };
+				}
+
+				// \uBC29\uBC95 1: \uD14C\uC774\uBE14 \uD589 \uD074\uB9AD (\uBAA8\uBC14\uC77C \uBDF0)
+				if (viewType === 'table') {
+					var titleEls = document.querySelectorAll('.project-table-title, [class*="table-title"]');
+					for (var i = 0; i < titleEls.length; i++) {
+						var el = titleEls[i];
+						if (normalize(el.textContent) === targetTitle) {
+							var row = el.closest('tr');
+							return clickContainer(row, el, 'table');
+						}
+					}
+				}
+
+				// \uBC29\uBC95 2: project-button \uD074\uB9AD (PC \uBDF0 \uCE74\uB4DC)
+				if (viewType === 'projectButton') {
+					var projectButtons = document.querySelectorAll('project-button.project-button');
+					for (var j = 0; j < projectButtons.length; j++) {
+						var btn = projectButtons[j];
+						var btnTitleEl = btn.querySelector('span.project-button-title, .project-button-title');
+						if (btnTitleEl && normalize(btnTitleEl.textContent) === targetTitle) {
+							return clickContainer(btn, btnTitleEl, 'projectButton');
+						}
+					}
+				}
+
+				// \uBC29\uBC95 3: mat-card \uD074\uB9AD (PC \uBDF0)
+				if (viewType === 'matcard') {
+					var matCards = document.querySelectorAll('mat-card.project-button-card');
+					for (var k = 0; k < matCards.length; k++) {
+						var card = matCards[k];
+						var cardTitleEl = card.querySelector('span.project-button-title, .project-button-title');
+						if (cardTitleEl && normalize(cardTitleEl.textContent) === targetTitle) {
+							return clickContainer(card, cardTitleEl, 'matcard');
+						}
+					}
+				}
+
+				// \uBC29\uBC95 4: \uC81C\uBAA9 \uD14D\uC2A4\uD2B8\uB85C \uD074\uB9AD \uAC00\uB2A5\uD55C \uC694\uC18C \uCC3E\uAE30 (\uD3F4\uBC31)
+				var allElements = document.querySelectorAll('h1, h2, h3, span, a, div, [class*="title"], [role="button"]');
+				for (var m = 0; m < allElements.length; m++) {
+					var cand = allElements[m];
+					if (normalize(cand.textContent) === targetTitle) {
+						var clickable = cand.closest('a[href*="/notebook/"], [role="button"], button, mat-card, tr, project-button, [class*="card"], [class*="item"]') || cand;
+						dispatchClick(clickable);
+						return { success: true, method: 'fallback' };
+					}
+				}
+
+				return { success: false, error: 'Notebook not found: ' + targetTitle };
+			})();
+		`);
+    if (!(clickResult == null ? void 0 : clickResult.success)) {
+      console.warn("[Star NotebookLM] Failed to click notebook element:", (clickResult == null ? void 0 : clickResult.error) || selected.title);
+    }
+    const navigatedId = await this.waitForNotebookNavigation(view, null, 1e4);
+    return navigatedId;
+  }
+  async createNewNotebookFromHomeAndWait(view) {
+    if (!view.webview)
+      return null;
+    await view.webview.executeJavaScript(`
+			(function() {
+				var buttons = document.querySelectorAll('button');
+				for (var i = 0; i < buttons.length; i++) {
+					var btn = buttons[i];
+					var text = (btn.textContent || '').toLowerCase();
+					if (text.includes('\uB9CC\uB4E4\uAE30') || text.includes('create')) {
+						btn.click();
+						return true;
+					}
+				}
+				return false;
+			})();
+		`);
+    const createdId = await this.waitForNotebookNavigation(view, null, 1e4);
+    await this.delay(800);
+    await view.webview.executeJavaScript(`
+			(function() {
+				var closeButtons = document.querySelectorAll('button[aria-label="\uB2EB\uAE30"], button[aria-label="Close"], mat-dialog-container button.close-button, .mat-mdc-dialog-container button[mat-dialog-close], mat-bottom-sheet-container button.close-button');
+				for (var i = 0; i < closeButtons.length; i++) {
+					var btn = closeButtons[i];
+					if (btn.offsetParent !== null) {
+						btn.click();
+						return { success: true, method: 'closeButton' };
+					}
+				}
+
+				var backdrop = document.querySelector('.cdk-overlay-backdrop, .mat-mdc-dialog-container + .cdk-overlay-backdrop');
+				if (backdrop) {
+					backdrop.click();
+					return { success: true, method: 'backdrop' };
+				}
+
+				document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+				return { success: true, method: 'escape' };
+			})();
+		`);
+    await this.delay(500);
+    return createdId;
   }
   // 배치용 노트북 선택 모달 표시
   showBatchNotebookModal(notes, notebooks) {
@@ -542,112 +788,14 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
         if (selected) {
           new import_obsidian.Notice(t("notice.sendingNotes", { title: selected.title, count: notes.length }));
           if (view && view.webview) {
-            if (selected.url) {
-              view.webview.loadURL(selected.url);
-            } else {
-              await view.webview.executeJavaScript(`
-								(function() {
-									const title = ${JSON.stringify(selected.title)};
-									const viewType = ${JSON.stringify(selected.viewType || "table")};
-
-									// \uBC29\uBC95 1: \uD14C\uC774\uBE14 \uD589 \uD074\uB9AD (\uBAA8\uBC14\uC77C \uBDF0)
-									if (viewType === 'table') {
-										const titleEls = document.querySelectorAll('.project-table-title');
-										for (const el of titleEls) {
-											if (el.textContent.trim() === title) {
-												const row = el.closest('tr');
-												if (row) {
-													row.click();
-													return { success: true, method: 'table' };
-												}
-											}
-										}
-									}
-
-									// \uBC29\uBC95 2: project-button \uD074\uB9AD (PC \uBDF0 \uCE74\uB4DC)
-									if (viewType === 'projectButton') {
-										const projectButtons = document.querySelectorAll('project-button.project-button');
-										for (const btn of projectButtons) {
-											const titleEl = btn.querySelector('span.project-button-title, .project-button-title');
-											if (titleEl && titleEl.textContent.trim() === title) {
-												const clickTarget = btn.querySelector('.primary-action-button, mat-card.project-button-card') || btn;
-												clickTarget.click();
-												return { success: true, method: 'projectButton' };
-											}
-										}
-									}
-
-									// \uBC29\uBC95 3: mat-card \uD074\uB9AD (PC \uBDF0)
-									if (viewType === 'matcard') {
-										const matCards = document.querySelectorAll('mat-card.project-button-card');
-										for (const card of matCards) {
-											const titleEl = card.querySelector('span.project-button-title, .project-button-title');
-											if (titleEl && titleEl.textContent.trim() === title) {
-												const clickTarget = card.querySelector('.primary-action-button') || card;
-												clickTarget.click();
-												return { success: true, method: 'matcard' };
-											}
-										}
-									}
-
-									// \uBC29\uBC95 4: \uC81C\uBAA9 \uD14D\uC2A4\uD2B8\uB85C \uD074\uB9AD \uAC00\uB2A5\uD55C \uC694\uC18C \uCC3E\uAE30 (\uD3F4\uBC31)
-									const allElements = document.querySelectorAll('*');
-									for (const el of allElements) {
-										if (el.textContent.trim() === title &&
-											(el.tagName === 'H2' || el.tagName === 'H3' ||
-											 el.className.includes('title') || el.closest('[role="button"]'))) {
-											const clickable = el.closest('[role="button"], a, button, [class*="card"], [class*="item"], tr') || el;
-											clickable.click();
-											return { success: true, method: 'fallback' };
-										}
-									}
-
-									return { success: false, error: 'Notebook not found: ' + title };
-								})();
-							`);
-            }
-            setTimeout(() => {
-              this.addSourcesToNotebook(view, notes);
-            }, 3e3);
+            const notebookId = await this.navigateToNotebook(view, selected);
+            await this.addSourcesToNotebook(view, notes, notebookId || void 0);
           }
         } else {
           new import_obsidian.Notice(t("notice.creatingNotebook"));
           if (view && view.webview) {
-            await view.webview.executeJavaScript(`
-							(function() {
-								const buttons = document.querySelectorAll('button');
-								for (const btn of buttons) {
-									const text = (btn.textContent || '').toLowerCase();
-									if (text.includes('\uB9CC\uB4E4\uAE30') || text.includes('create')) {
-										btn.click();
-										return true;
-									}
-								}
-								return false;
-							})();
-						`);
-            setTimeout(async () => {
-              await view.webview.executeJavaScript(`
-								(function() {
-									const closeButtons = document.querySelectorAll('button[aria-label="\uB2EB\uAE30"], button[aria-label="Close"], mat-dialog-container button.close-button, .mat-mdc-dialog-container button[mat-dialog-close], mat-bottom-sheet-container button.close-button');
-									for (const btn of closeButtons) {
-										if (btn.offsetParent !== null) {
-											btn.click();
-											return { success: true, method: 'closeButton' };
-										}
-									}
-									const backdrop = document.querySelector('.cdk-overlay-backdrop, .mat-mdc-dialog-container + .cdk-overlay-backdrop');
-									if (backdrop) {
-										backdrop.click();
-										return { success: true, method: 'backdrop' };
-									}
-									document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
-									return { success: true, method: 'escape' };
-								})();
-							`);
-              await this.delay(500);
-              this.addSourcesToNotebook(view, notes);
-            }, 3500);
+            const createdId = await this.createNewNotebookFromHomeAndWait(view);
+            await this.addSourcesToNotebook(view, notes, createdId || void 0);
           }
         }
       }
@@ -655,7 +803,7 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
     modal.open();
   }
   // 배치 소스 추가 메서드
-  async addSourcesToNotebook(view, notes) {
+  async addSourcesToNotebook(view, notes, targetNotebookId) {
     const total = notes.length;
     let success = 0;
     let failed = 0;
@@ -663,7 +811,7 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
       const note = notes[i];
       new import_obsidian.Notice(t("notice.batchProgress", { current: i + 1, total, title: note.title }));
       try {
-        await this.addSourceToNotebook(view, note);
+        await this.addSourceToNotebook(view, note, targetNotebookId);
         success++;
       } catch (error) {
         console.error(`[Star NotebookLM] Failed to add ${note.title}:`, error);
@@ -712,14 +860,16 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
 
 				// AT \uD1A0\uD070 \uCD94\uCD9C
 				var atToken = null;
-				var scripts = document.querySelectorAll('script');
-				for (var i = 0; i < scripts.length; i++) {
-					var text = scripts[i].textContent || '';
-					var match = text.match(/"SNlM0e":"([^"]+)"/);
-					if (match) { atToken = match[1]; break; }
-				}
-				if (!atToken && window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
+				if (window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
 					atToken = window.WIZ_global_data.SNlM0e;
+				}
+				if (!atToken) {
+					var scripts = document.querySelectorAll('script');
+					for (var i = 0; i < scripts.length; i++) {
+						var text = scripts[i].textContent || '';
+						var match = text.match(/"SNlM0e":"([^"]+)"/);
+						if (match) { atToken = match[1]; break; }
+					}
 				}
 
 				if (!atToken) {
@@ -746,26 +896,49 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
 						if (xhr.status === 200 && text.includes('wrb.fr')) {
 							// batchexecute \uC751\uB2F5 \uD30C\uC2F1
 							var notebooks = [];
-							// ")]}
-" \uC811\uB450\uC0AC \uC81C\uAC70 \uD6C4 \uD30C\uC2F1
-							var lines = text.split('\\n');
+							var seenIds = new Set();
+							var uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+							// ")]}\\n" \uC811\uB450\uC0AC \uC81C\uAC70 \uD6C4 \uD30C\uC2F1
+							var lines = text.split(/\\r?\\n/);
 							for (var i = 0; i < lines.length; i++) {
+								var line = lines[i].trim();
+								if (!line) continue;
 								try {
-									var parsed = JSON.parse(lines[i]);
-									if (Array.isArray(parsed) && parsed[0] && parsed[0][0] === 'wrb.fr') {
-										var innerData = JSON.parse(parsed[0][2]);
-										// innerData[0]\uC774 \uB178\uD2B8\uBD81 \uBAA9\uB85D \uBC30\uC5F4
-										if (Array.isArray(innerData) && Array.isArray(innerData[0])) {
-											innerData[0].forEach(function(nb) {
-												if (nb && nb[0]) {
-													notebooks.push({
-														id: nb[0],
-														title: (nb[1] || nb[2] || 'Untitled').toString(),
-														url: 'https://notebooklm.google.com/notebook/' + nb[0],
-														viewType: 'rpc'
+									var parsed = JSON.parse(line);
+									if (Array.isArray(parsed)) {
+										for (var c = 0; c < parsed.length; c++) {
+											var chunk = parsed[c];
+											if (Array.isArray(chunk) && chunk[0] === 'wrb.fr' && typeof chunk[2] === 'string') {
+												var innerData = JSON.parse(chunk[2]);
+												// innerData[0]\uC774 \uB178\uD2B8\uBD81 \uBAA9\uB85D \uBC30\uC5F4
+												if (Array.isArray(innerData) && Array.isArray(innerData[0])) {
+													innerData[0].forEach(function(nb) {
+														if (!Array.isArray(nb)) return;
+														var id = null;
+														var title = 'Untitled';
+
+														if (typeof nb[2] === 'string' && uuidRe.test(nb[2])) {
+															id = nb[2];
+															title = (typeof nb[0] === 'string' && nb[0].trim()) ? nb[0].trim() : 'Untitled';
+														} else if (typeof nb[0] === 'string' && uuidRe.test(nb[0])) {
+															id = nb[0];
+															title = (typeof nb[1] === 'string' && nb[1].trim())
+																? nb[1].trim()
+																: ((typeof nb[2] === 'string' && nb[2].trim()) ? nb[2].trim() : 'Untitled');
+														}
+
+														if (id && !seenIds.has(id)) {
+															seenIds.add(id);
+															notebooks.push({
+																id: id,
+																title: title,
+																url: 'https://notebooklm.google.com/notebook/' + id,
+																viewType: 'rpc'
+															});
+														}
 													});
 												}
-											});
+											}
 										}
 									}
 								} catch(e) {}
@@ -815,6 +988,23 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
 			(function() {
 				var notebooks = [];
 				var seen = new Set();
+				function normalizeTitle(str) {
+					return (str || '').replace(/\\s+/g, ' ').trim();
+				}
+				function extractLinkInfo(container) {
+					var linkEl = container.querySelector('a[href*="/notebook/"]');
+					if (!linkEl && container.closest) {
+						linkEl = container.closest('a[href*="/notebook/"]');
+					}
+					if (!linkEl) return null;
+					var href = linkEl.getAttribute('href') || '';
+					var match = href.match(/\\/notebook\\/([^/\\?]+)/);
+					if (!match) return null;
+					return {
+						id: match[1],
+						url: 'https://notebooklm.google.com/notebook/' + match[1]
+					};
+				}
 
 				// \uBC29\uBC95 1: project-table (\uBAA8\uBC14\uC77C/\uC881\uC740 \uD654\uBA74)
 				var table = document.querySelector('table.project-table');
@@ -823,10 +1013,17 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
 					rows.forEach(function(row, index) {
 						var titleEl = row.querySelector('.project-table-title, [class*="table-title"]');
 						if (titleEl) {
-							var title = titleEl.textContent.trim();
-							if (title && !seen.has(title)) {
-								seen.add(title);
-								notebooks.push({ id: 'row-' + index, title: title, url: '', viewType: 'table' });
+							var title = normalizeTitle(titleEl.textContent);
+							var linkInfo = extractLinkInfo(row);
+							var key = linkInfo ? linkInfo.id : title;
+							if (title && !seen.has(key)) {
+								seen.add(key);
+								notebooks.push({
+									id: linkInfo ? linkInfo.id : 'row-' + index,
+									title: title,
+									url: linkInfo ? linkInfo.url : '',
+									viewType: 'table'
+								});
 							}
 						}
 					});
@@ -838,10 +1035,17 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
 					projectButtons.forEach(function(btn, index) {
 						var titleEl = btn.querySelector('span.project-button-title, .project-button-title');
 						if (titleEl) {
-							var title = titleEl.textContent.trim();
-							if (title && !seen.has(title) && !title.includes('\uC0C8 \uB178\uD2B8') && !title.includes('\uB9CC\uB4E4\uAE30')) {
-								seen.add(title);
-								notebooks.push({ id: 'projectbtn-' + index, title: title, url: '', viewType: 'projectButton' });
+							var title = normalizeTitle(titleEl.textContent);
+							var linkInfo = extractLinkInfo(btn);
+							var key = linkInfo ? linkInfo.id : title;
+							if (title && !seen.has(key) && !title.includes('\uC0C8 \uB178\uD2B8') && !title.includes('\uB9CC\uB4E4\uAE30') && title.toLowerCase() !== 'create new notebook') {
+								seen.add(key);
+								notebooks.push({
+									id: linkInfo ? linkInfo.id : 'projectbtn-' + index,
+									title: title,
+									url: linkInfo ? linkInfo.url : '',
+									viewType: 'projectButton'
+								});
 							}
 						}
 					});
@@ -854,11 +1058,11 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
 						var match = href.match(/\\/notebook\\/([^/\\?]+)/);
 						if (match && !seen.has(match[1])) {
 							seen.add(match[1]);
-							var title = el.textContent.trim() || 'Untitled notebook';
+							var title = normalizeTitle(el.textContent) || 'Untitled notebook';
 							if (!title.includes('\uC0C8 \uB178\uD2B8') && !title.includes('\uB9CC\uB4E4\uAE30')) {
 								notebooks.push({
 									id: match[1], title: title,
-									url: 'https://notebooklm.google.com' + href, viewType: 'link'
+									url: 'https://notebooklm.google.com/notebook/' + match[1], viewType: 'link'
 								});
 							}
 						}
@@ -877,119 +1081,14 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
       if (selected) {
         new import_obsidian.Notice(t("notice.movingToNotebook", { title: selected.title }));
         if (view && view.webview) {
-          if (selected.url) {
-            view.webview.loadURL(selected.url);
-          } else {
-            await view.webview.executeJavaScript(`
-							(function() {
-								const title = ${JSON.stringify(selected.title)};
-								const viewType = ${JSON.stringify(selected.viewType || "table")};
-
-								// \uBC29\uBC95 1: \uD14C\uC774\uBE14 \uD589 \uD074\uB9AD (\uBAA8\uBC14\uC77C \uBDF0)
-								if (viewType === 'table') {
-									const titleEls = document.querySelectorAll('.project-table-title');
-									for (const el of titleEls) {
-										if (el.textContent.trim() === title) {
-											const row = el.closest('tr');
-											if (row) {
-												row.click();
-												return { success: true, method: 'table' };
-											}
-										}
-									}
-								}
-
-								// \uBC29\uBC95 2: project-button \uD074\uB9AD (PC \uBDF0 \uCE74\uB4DC)
-								if (viewType === 'projectButton') {
-									const projectButtons = document.querySelectorAll('project-button.project-button');
-									for (const btn of projectButtons) {
-										const titleEl = btn.querySelector('span.project-button-title, .project-button-title');
-										if (titleEl && titleEl.textContent.trim() === title) {
-											// mat-card \uB610\uB294 primary-action-button \uD074\uB9AD
-											const clickTarget = btn.querySelector('.primary-action-button, mat-card.project-button-card') || btn;
-											clickTarget.click();
-											return { success: true, method: 'projectButton' };
-										}
-									}
-								}
-
-								// \uBC29\uBC95 3: mat-card \uD074\uB9AD (PC \uBDF0)
-								if (viewType === 'matcard') {
-									const matCards = document.querySelectorAll('mat-card.project-button-card');
-									for (const card of matCards) {
-										const titleEl = card.querySelector('span.project-button-title, .project-button-title');
-										if (titleEl && titleEl.textContent.trim() === title) {
-											const clickTarget = card.querySelector('.primary-action-button') || card;
-											clickTarget.click();
-											return { success: true, method: 'matcard' };
-										}
-									}
-								}
-
-								// \uBC29\uBC95 4: \uC81C\uBAA9 \uD14D\uC2A4\uD2B8\uB85C \uD074\uB9AD \uAC00\uB2A5\uD55C \uC694\uC18C \uCC3E\uAE30 (\uD3F4\uBC31)
-								const allElements = document.querySelectorAll('*');
-								for (const el of allElements) {
-									if (el.textContent.trim() === title &&
-										(el.tagName === 'H2' || el.tagName === 'H3' ||
-										 el.className.includes('title') || el.closest('[role="button"]'))) {
-										// \uD074\uB9AD \uAC00\uB2A5\uD55C \uBD80\uBAA8 \uCC3E\uAE30
-										const clickable = el.closest('[role="button"], a, button, [class*="card"], [class*="item"], tr') || el;
-										clickable.click();
-										return { success: true, method: 'fallback' };
-									}
-								}
-
-								return { success: false, error: 'Notebook not found: ' + title };
-							})();
-						`);
-          }
-          setTimeout(() => {
-            this.addSourceToNotebook(view, note);
-          }, 3e3);
+          const notebookId = await this.navigateToNotebook(view, selected);
+          await this.addSourceToNotebook(view, note, notebookId || void 0);
         }
       } else {
         new import_obsidian.Notice(t("notice.creatingNotebook"));
         if (view && view.webview) {
-          await view.webview.executeJavaScript(`
-						(function() {
-							const buttons = document.querySelectorAll('button');
-							for (const btn of buttons) {
-								const text = (btn.textContent || '').toLowerCase();
-								if (text.includes('\uB9CC\uB4E4\uAE30') || text.includes('create')) {
-									btn.click();
-									return true;
-								}
-							}
-							return false;
-						})();
-					`);
-          setTimeout(async () => {
-            await view.webview.executeJavaScript(`
-							(function() {
-								// \uBC29\uBC95 1: \uB2E4\uC774\uC5BC\uB85C\uADF8 \uB2EB\uAE30 \uBC84\uD2BC \uD074\uB9AD
-								const closeButtons = document.querySelectorAll('button[aria-label="\uB2EB\uAE30"], button[aria-label="Close"], mat-dialog-container button.close-button, .mat-mdc-dialog-container button[mat-dialog-close], mat-bottom-sheet-container button.close-button');
-								for (const btn of closeButtons) {
-									if (btn.offsetParent !== null) {
-										btn.click();
-										return { success: true, method: 'closeButton' };
-									}
-								}
-
-								// \uBC29\uBC95 2: \uBC31\uB4DC\uB86D \uD074\uB9AD
-								const backdrop = document.querySelector('.cdk-overlay-backdrop, .mat-mdc-dialog-container + .cdk-overlay-backdrop');
-								if (backdrop) {
-									backdrop.click();
-									return { success: true, method: 'backdrop' };
-								}
-
-								// \uBC29\uBC95 3: Escape \uD0A4 \uC804\uC1A1
-								document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
-								return { success: true, method: 'escape' };
-							})();
-						`);
-            await this.delay(500);
-            this.addSourceToNotebook(view, note);
-          }, 3500);
+          const createdId = await this.createNewNotebookFromHomeAndWait(view);
+          await this.addSourceToNotebook(view, note, createdId || void 0);
         }
       }
     });
@@ -1021,14 +1120,16 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
 
 					// AT \uD1A0\uD070 \uCD94\uCD9C
 					var atToken = null;
-					var scripts = document.querySelectorAll('script');
-					for (var i = 0; i < scripts.length; i++) {
-						var text = scripts[i].textContent || '';
-						var match = text.match(/"SNlM0e":"([^"]+)"/);
-						if (match) { atToken = match[1]; break; }
-					}
-					if (!atToken && window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
+					if (window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
 						atToken = window.WIZ_global_data.SNlM0e;
+					}
+					if (!atToken) {
+						var scripts = document.querySelectorAll('script');
+						for (var i = 0; i < scripts.length; i++) {
+							var text = scripts[i].textContent || '';
+							var match = text.match(/"SNlM0e":"([^"]+)"/);
+							if (match) { atToken = match[1]; break; }
+						}
 					}
 
 					if (!atToken) {
@@ -1055,14 +1156,26 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
 							if (xhr.status === 200 && text.includes('wrb.fr')) {
 								// \uC751\uB2F5\uC5D0\uC11C \uC0C8 \uB178\uD2B8\uBD81 ID \uCD94\uCD9C
 								var notebookId = null;
-								var lines = text.split('\\n');
+								var uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+								var lines = text.split(/\\r?\\n/);
 								for (var i = 0; i < lines.length; i++) {
+									var line = lines[i].trim();
+									if (!line) continue;
 									try {
-										var parsed = JSON.parse(lines[i]);
-										if (Array.isArray(parsed) && parsed[0] && parsed[0][0] === 'wrb.fr') {
-											var innerData = JSON.parse(parsed[0][2]);
-											if (innerData && innerData[0]) {
-												notebookId = innerData[0];
+										var parsed = JSON.parse(line);
+										if (Array.isArray(parsed)) {
+											for (var c = 0; c < parsed.length; c++) {
+												var chunk = parsed[c];
+												if (Array.isArray(chunk) && chunk[0] === 'wrb.fr' && typeof chunk[2] === 'string') {
+													var innerData = JSON.parse(chunk[2]);
+													if (Array.isArray(innerData)) {
+														if (typeof innerData[2] === 'string' && uuidRe.test(innerData[2])) {
+															notebookId = innerData[2];
+														} else if (typeof innerData[0] === 'string' && uuidRe.test(innerData[0])) {
+															notebookId = innerData[0];
+														}
+													}
+												}
 											}
 										}
 									} catch(e) {}
@@ -1102,9 +1215,8 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
       if ((result == null ? void 0 : result.success) && result.notebookId) {
         new import_obsidian.Notice(t("notice.notebookCreated", { title: notebookTitle }));
         view.webview.loadURL("https://notebooklm.google.com/notebook/" + result.notebookId);
-        setTimeout(() => {
-          this.addSourceToNotebook(view, note);
-        }, 3e3);
+        await this.waitForNotebookNavigation(view, result.notebookId, 1e4);
+        await this.addSourceToNotebook(view, note, result.notebookId);
       } else {
         await this.createNewNotebookViaDOM(view, note);
       }
@@ -1142,40 +1254,39 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
     }
   }
   // 노트북에 소스 추가 (완전 자동화)
-  async addSourceToNotebook(view, note) {
+  async addSourceToNotebook(view, note, targetNotebookId) {
     if (!view.webview)
       return;
     if (this.settings.sourceAddMethod === "api") {
-      await this.addSourceViaAPI(view, note);
+      await this.addSourceViaAPI(view, note, targetNotebookId);
       return;
     }
     await this.addSourceViaDOM(view, note);
   }
   // API 직접 호출 방식으로 소스 추가
   // izAoDd RPC로 텍스트/URL 모두 지원!
-  async addSourceViaAPI(view, note) {
+  async addSourceViaAPI(view, note, targetNotebookId) {
     if (!view.webview)
       return;
     if (note.shareLink) {
-      await this.addUrlSourceViaAPI(view, note);
+      await this.addUrlSourceViaAPI(view, note, targetNotebookId);
       return;
     }
-    await this.addTextSourceViaAPI(view, note);
+    await this.addTextSourceViaAPI(view, note, targetNotebookId);
   }
-  // 텍스트 소스 API 추가 (izAoDd RPC) - nlm-py에서 검증된 페이로드
-  async addTextSourceViaAPI(view, note) {
+  async getPageNotebookAndToken(view) {
     if (!view.webview)
-      return;
-    const title = note.title;
-    const content = note.content;
-    new import_obsidian.Notice(t("notice.addingTextSource", { title }));
-    try {
-      const pageInfo = await view.webview.executeJavaScript(`
-				(function() {
-					const match = window.location.pathname.match(/\\/notebook\\/([^/]+)/);
-					const notebookId = match ? match[1] : null;
+      return { notebookId: null, atToken: null };
+    return await view.webview.executeJavaScript(`
+			(function() {
+				const match = window.location.pathname.match(/\\/notebook\\/([^/]+)/);
+				const notebookId = match ? match[1] : null;
 
-					let atToken = null;
+				let atToken = null;
+				if (window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
+					atToken = window.WIZ_global_data.SNlM0e;
+				}
+				if (!atToken) {
 					const scripts = document.querySelectorAll('script');
 					for (const script of scripts) {
 						const text = script.textContent || '';
@@ -1185,16 +1296,24 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
 							break;
 						}
 					}
-					if (!atToken && window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
-						atToken = window.WIZ_global_data.SNlM0e;
-					}
+				}
 
-					return { notebookId, atToken };
-				})();
-			`);
-      if (!pageInfo.notebookId) {
+				return { notebookId, atToken };
+			})();
+		`);
+  }
+  // 텍스트 소스 API 추가 (izAoDd RPC) - nlm-py에서 검증된 페이로드
+  async addTextSourceViaAPI(view, note, targetNotebookId) {
+    if (!view.webview)
+      return;
+    const title = note.title;
+    const content = note.content;
+    new import_obsidian.Notice(t("notice.addingTextSource", { title }));
+    try {
+      const pageInfo = await this.getPageNotebookAndToken(view);
+      const resolvedNotebookId = (this.isRealNotebookId(targetNotebookId) ? targetNotebookId : null) || pageInfo.notebookId;
+      if (!resolvedNotebookId) {
         new import_obsidian.Notice(t("notice.selectNotebookFirst"));
-        await this.addSourceViaDOM(view, note);
         return;
       }
       if (!pageInfo.atToken) {
@@ -1217,8 +1336,8 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
 						return new TextDecoder('utf-8').decode(bytes);
 					}
 
-					var notebookId = "${pageInfo.notebookId}";
-					var atToken = "${pageInfo.atToken}";
+					var notebookId = ${JSON.stringify(resolvedNotebookId)};
+					var atToken = ${JSON.stringify(pageInfo.atToken)};
 					var title = decodeBase64UTF8("${encodedTitle}");
 					var content = decodeBase64UTF8("${encodedContent}");
 					var requestId = "${requestId}";
@@ -1303,34 +1422,14 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
     }
   }
   // URL 소스 API 추가 (izAoDd RPC) - 테스트로 검증됨
-  async addUrlSourceViaAPI(view, note) {
+  async addUrlSourceViaAPI(view, note, targetNotebookId) {
     if (!view.webview || !note.shareLink)
       return;
     new import_obsidian.Notice(t("notice.addingUrlSource", { title: note.title }));
     try {
-      const pageInfo = await view.webview.executeJavaScript(`
-				(function() {
-					const match = window.location.pathname.match(/\\/notebook\\/([^/]+)/);
-					const notebookId = match ? match[1] : null;
-
-					let atToken = null;
-					const scripts = document.querySelectorAll('script');
-					for (const script of scripts) {
-						const text = script.textContent || '';
-						const tokenMatch = text.match(/"SNlM0e":"([^"]+)"/);
-						if (tokenMatch) {
-							atToken = tokenMatch[1];
-							break;
-						}
-					}
-					if (!atToken && window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
-						atToken = window.WIZ_global_data.SNlM0e;
-					}
-
-					return { notebookId, atToken };
-				})();
-			`);
-      if (!pageInfo.notebookId) {
+      const pageInfo = await this.getPageNotebookAndToken(view);
+      const resolvedNotebookId = (this.isRealNotebookId(targetNotebookId) ? targetNotebookId : null) || pageInfo.notebookId;
+      if (!resolvedNotebookId) {
         new import_obsidian.Notice(t("notice.selectNotebookFirst"));
         return;
       }
@@ -1343,9 +1442,9 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
       const requestId = "obsidian_url_api_" + Date.now();
       await view.webview.executeJavaScript(`
 				(function() {
-					var notebookId = "${pageInfo.notebookId}";
-					var atToken = "${pageInfo.atToken}";
-					var url = "${shareLink}";
+					var notebookId = ${JSON.stringify(resolvedNotebookId)};
+					var atToken = ${JSON.stringify(pageInfo.atToken)};
+					var url = ${JSON.stringify(shareLink)};
 					var requestId = "${requestId}";
 
 					window['__obsidian_result_' + requestId] = { pending: true };
@@ -1959,18 +2058,8 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
       content: text,
       path: ""
     };
-    await this.openNotebookLMView();
-    const view = this.getNotebookLMView();
-    if (view && view.webview) {
-      new import_obsidian.Notice(t("notice.fetchingNotebooks"));
-      view.webview.loadURL("https://notebooklm.google.com");
-      setTimeout(async () => {
-        const notebooks = await this.getNotebooksFromWebview();
-        this.showNotebookModal(note, notebooks);
-      }, 3e3);
-    } else {
-      this.showNotebookModal(note, []);
-    }
+    const notebooks = await this.prepareAndFetchNotebooks(t("notice.fetchingNotebooks"));
+    this.showNotebookModal(note, notebooks);
   }
   addToQueue(note) {
     const id = `note-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
@@ -1984,9 +2073,10 @@ var StarNotebookLMPlugin = class extends import_obsidian.Plugin {
   }
 };
 var NotebookLMView = class extends import_obsidian.ItemView {
-  // Electron webview
   constructor(leaf, plugin) {
     super(leaf);
+    // Electron webview
+    this.isDomReady = false;
     this.plugin = plugin;
   }
   getViewType() {
@@ -2018,8 +2108,10 @@ var NotebookLMView = class extends import_obsidian.ItemView {
 		></webview>`;
     this.webviewEl.innerHTML = webviewHtml;
     this.webview = this.webviewEl.querySelector("webview");
+    this.isDomReady = false;
     if (this.webview) {
       this.webview.addEventListener("dom-ready", () => {
+        this.isDomReady = true;
         this.injectScript();
       });
       this.webview.addEventListener("ipc-message", (event) => {
@@ -2029,7 +2121,33 @@ var NotebookLMView = class extends import_obsidian.ItemView {
       });
     }
   }
+  async waitForDomReady(timeoutMs = 8e3) {
+    if (!this.webview)
+      return false;
+    if (this.isDomReady)
+      return true;
+    return new Promise((resolve) => {
+      let settled = false;
+      const onReady = () => {
+        if (settled)
+          return;
+        settled = true;
+        clearTimeout(timer);
+        this.webview.removeEventListener("dom-ready", onReady);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        if (settled)
+          return;
+        settled = true;
+        this.webview.removeEventListener("dom-ready", onReady);
+        resolve(this.isDomReady);
+      }, timeoutMs);
+      this.webview.addEventListener("dom-ready", onReady);
+    });
+  }
   async onClose() {
+    this.isDomReady = false;
   }
   refresh() {
     if (this.webview) {

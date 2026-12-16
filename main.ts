@@ -22,6 +22,7 @@ interface NotebookInfo {
 	id: string;
 	title: string;
 	url: string;
+	viewType?: 'rpc' | 'table' | 'projectButton' | 'matcard' | 'link';
 }
 
 type SourceAddMethod = 'dom' | 'api';
@@ -509,24 +510,8 @@ export default class StarNotebookLMPlugin extends Plugin {
 			return;
 		}
 
-		// NotebookLM 뷰 열기
-		await this.openNotebookLMView();
-		const view = this.getNotebookLMView();
-
-		if (view && view.webview) {
-			// 노트북 목록 페이지로 이동
-			new Notice(t('notice.fetchingNotebooks'));
-			view.webview.loadURL('https://notebooklm.google.com');
-
-			// 페이지 로드 대기 후 노트북 목록 가져오고 모달 표시
-			setTimeout(async () => {
-				const notebooks = await this.getNotebooksFromWebview();
-				this.showNotebookModal(note, notebooks);
-			}, 3000);
-		} else {
-			// 웹뷰 없으면 바로 모달 표시
-			this.showNotebookModal(note, []);
-		}
+		const notebooks = await this.prepareAndFetchNotebooks(t('notice.fetchingNotebooks'));
+		this.showNotebookModal(note, notebooks);
 	}
 
 	// 노트북 선택 모달 표시
@@ -610,25 +595,8 @@ export default class StarNotebookLMPlugin extends Plugin {
 
 	async sendFileToQueue(file: TFile) {
 		const note = await this.getFileContent(file);
-
-		// NotebookLM 웹뷰 열기
-		await this.openNotebookLMView();
-		const view = this.getNotebookLMView();
-
-		if (view && view.webview) {
-			// 노트북 목록 페이지로 이동 (노트북 목록을 가져오기 위해)
-			new Notice(t('notice.fetchingNotebooks'));
-			view.webview.loadURL('https://notebooklm.google.com');
-
-			// 페이지 로드 대기 후 노트북 목록 가져오기
-			setTimeout(async () => {
-				const notebooks = await this.getNotebooksFromWebview();
-				this.showNotebookModal(note, notebooks);
-			}, 3000);
-		} else {
-			// 웹뷰 없으면 바로 모달 표시
-			this.showNotebookModal(note, []);
-		}
+		const notebooks = await this.prepareAndFetchNotebooks(t('notice.fetchingNotebooks'));
+		this.showNotebookModal(note, notebooks);
 	}
 
 	// 다중 파일 대기열에 추가 (배치 전송)
@@ -638,21 +606,316 @@ export default class StarNotebookLMPlugin extends Plugin {
 			files.map(file => this.getFileContent(file))
 		);
 
-		// NotebookLM 뷰 열기
+		const notebooks = await this.prepareAndFetchNotebooks(t('notice.preparingNotes', { count: notes.length }));
+		this.showBatchNotebookModal(notes, notebooks);
+	}
+
+	private isRealNotebookId(id?: string | null): id is string {
+		return Boolean(id && !/^(row|projectbtn)-/.test(id));
+	}
+
+	private async waitForWebviewPageReady(view: NotebookLMView, timeoutMs: number = 8000): Promise<void> {
+		if (!view.webview) return;
+
+		await view.waitForDomReady(timeoutMs);
+
+		const deadline = Date.now() + timeoutMs;
+		while (Date.now() < deadline) {
+			try {
+				const ready = await view.webview.executeJavaScript(`
+					(function() {
+						if (document.readyState !== 'complete') return false;
+						if (window.WIZ_global_data && window.WIZ_global_data.SNlM0e) return true;
+						var scripts = document.querySelectorAll('script');
+						for (var i = 0; i < scripts.length; i++) {
+							if ((scripts[i].textContent || '').indexOf('"SNlM0e":"') !== -1) return true;
+						}
+						return Boolean(
+							document.querySelector('table.project-table, project-button.project-button, a[href*="/notebook/"]')
+						);
+					})();
+				`);
+				if (ready) return;
+			} catch {
+				// Ignore transient errors while page is transitioning
+			}
+			await this.delay(300);
+		}
+	}
+
+	private async prepareAndFetchNotebooks(noticeText: string): Promise<NotebookInfo[]> {
 		await this.openNotebookLMView();
 		const view = this.getNotebookLMView();
 
-		if (view && view.webview) {
-			new Notice(t('notice.preparingNotes', { count: notes.length }));
-			view.webview.loadURL('https://notebooklm.google.com');
-
-			setTimeout(async () => {
-				const notebooks = await this.getNotebooksFromWebview();
-				this.showBatchNotebookModal(notes, notebooks);
-			}, 3000);
-		} else {
-			this.showBatchNotebookModal(notes, []);
+		if (!view || !view.webview) {
+			return [];
 		}
+
+		new Notice(noticeText);
+		await view.waitForDomReady(8000);
+
+		let currentUrl = '';
+		try {
+			currentUrl = view.webview.getURL() || '';
+		} catch {
+			currentUrl = '';
+		}
+
+		if (currentUrl.includes('accounts.google.com')) {
+			return [];
+		}
+
+		if (currentUrl.startsWith('https://notebooklm.google.com')) {
+			await this.waitForWebviewPageReady(view, 5000);
+			try {
+				const rpcNotebooks = await this.getNotebooksViaRPC(view);
+				if (rpcNotebooks.length > 0) {
+					return rpcNotebooks;
+				}
+			} catch {
+				// Fall through to home page reload / DOM fallback
+			}
+
+			let pathname = '';
+			try {
+				pathname = new URL(currentUrl).pathname;
+			} catch {
+				pathname = '';
+			}
+
+			if (pathname !== '/' && pathname !== '') {
+				view.webview.loadURL('https://notebooklm.google.com');
+				await this.waitForWebviewPageReady(view, 8000);
+				return await this.getNotebooksFromWebview();
+			}
+
+			try {
+				return await this.getNotebooksViaDOM(view);
+			} catch (error) {
+				console.error('[Star NotebookLM] DOM 노트북 목록도 실패:', error);
+				return [];
+			}
+		}
+
+		view.webview.loadURL('https://notebooklm.google.com');
+		await this.waitForWebviewPageReady(view, 8000);
+		return await this.getNotebooksFromWebview();
+	}
+
+	private async waitForNotebookNavigation(view: NotebookLMView, expectedId?: string | null, timeoutMs: number = 10000): Promise<string | null> {
+		if (!view.webview) return null;
+
+		const checkScript = `
+			(function() {
+				var match = window.location.pathname.match(/\\/notebook\\/([^/]+)/);
+				var notebookId = match ? match[1] : null;
+				var hasAtToken = Boolean(window.WIZ_global_data && window.WIZ_global_data.SNlM0e);
+				if (!hasAtToken) {
+					var scripts = document.querySelectorAll('script');
+					for (var i = 0; i < scripts.length; i++) {
+						if ((scripts[i].textContent || '').indexOf('"SNlM0e":"') !== -1) {
+							hasAtToken = true;
+							break;
+						}
+					}
+				}
+				return {
+					notebookId: notebookId,
+					hasAtToken: hasAtToken,
+					readyState: document.readyState
+				};
+			})();
+		`;
+
+		const deadline = Date.now() + timeoutMs;
+		while (Date.now() < deadline) {
+			try {
+				const state = await view.webview.executeJavaScript(checkScript);
+				if (state && state.notebookId) {
+					const idMatches = !expectedId || state.notebookId === expectedId;
+					if (idMatches && (state.hasAtToken || state.readyState === 'complete')) {
+						return state.notebookId;
+					}
+				}
+			} catch {
+				// Ignore transient errors during page transitions
+			}
+			await this.delay(300);
+		}
+
+		try {
+			const finalState = await view.webview.executeJavaScript(checkScript);
+			return finalState?.notebookId || null;
+		} catch {
+			return null;
+		}
+	}
+
+	private async navigateToNotebook(view: NotebookLMView, selected: NotebookInfo): Promise<string | null> {
+		if (!view.webview) return null;
+
+		const knownId = this.isRealNotebookId(selected.id) ? selected.id : null;
+
+		if (selected.url) {
+			let alreadyThere = false;
+			if (knownId) {
+				try {
+					const currentUrl = view.webview.getURL() || '';
+					alreadyThere = currentUrl.includes(`/notebook/${knownId}`);
+				} catch {
+					alreadyThere = false;
+				}
+			}
+
+			if (!alreadyThere) {
+				view.webview.loadURL(selected.url);
+			}
+
+			const navigatedId = await this.waitForNotebookNavigation(view, knownId, 10000);
+			return navigatedId || knownId;
+		}
+
+		const clickResult = await view.webview.executeJavaScript(`
+			(function() {
+				var targetTitle = ${JSON.stringify(selected.title)}.replace(/\\s+/g, ' ').trim();
+				var viewType = ${JSON.stringify(selected.viewType || 'table')};
+
+				function normalize(str) {
+					return (str || '').replace(/\\s+/g, ' ').trim();
+				}
+
+				function dispatchClick(el) {
+					if (!el) return false;
+					if (typeof el.click === 'function') {
+						el.click();
+					} else {
+						el.dispatchEvent(new MouseEvent('click', {
+							bubbles: true,
+							cancelable: true,
+							view: window
+						}));
+					}
+					return true;
+				}
+
+				function clickContainer(container, fallbackEl, method) {
+					var selector = method === 'table'
+						? 'a[href*="/notebook/"]'
+						: 'a[href*="/notebook/"], .primary-action-button, mat-card.project-button-card';
+					var target = (container && container.querySelector(selector))
+						|| container
+						|| fallbackEl;
+					dispatchClick(target);
+					return { success: true, method: method };
+				}
+
+				// 방법 1: 테이블 행 클릭 (모바일 뷰)
+				if (viewType === 'table') {
+					var titleEls = document.querySelectorAll('.project-table-title, [class*="table-title"]');
+					for (var i = 0; i < titleEls.length; i++) {
+						var el = titleEls[i];
+						if (normalize(el.textContent) === targetTitle) {
+							var row = el.closest('tr');
+							return clickContainer(row, el, 'table');
+						}
+					}
+				}
+
+				// 방법 2: project-button 클릭 (PC 뷰 카드)
+				if (viewType === 'projectButton') {
+					var projectButtons = document.querySelectorAll('project-button.project-button');
+					for (var j = 0; j < projectButtons.length; j++) {
+						var btn = projectButtons[j];
+						var btnTitleEl = btn.querySelector('span.project-button-title, .project-button-title');
+						if (btnTitleEl && normalize(btnTitleEl.textContent) === targetTitle) {
+							return clickContainer(btn, btnTitleEl, 'projectButton');
+						}
+					}
+				}
+
+				// 방법 3: mat-card 클릭 (PC 뷰)
+				if (viewType === 'matcard') {
+					var matCards = document.querySelectorAll('mat-card.project-button-card');
+					for (var k = 0; k < matCards.length; k++) {
+						var card = matCards[k];
+						var cardTitleEl = card.querySelector('span.project-button-title, .project-button-title');
+						if (cardTitleEl && normalize(cardTitleEl.textContent) === targetTitle) {
+							return clickContainer(card, cardTitleEl, 'matcard');
+						}
+					}
+				}
+
+				// 방법 4: 제목 텍스트로 클릭 가능한 요소 찾기 (폴백)
+				var allElements = document.querySelectorAll('h1, h2, h3, span, a, div, [class*="title"], [role="button"]');
+				for (var m = 0; m < allElements.length; m++) {
+					var cand = allElements[m];
+					if (normalize(cand.textContent) === targetTitle) {
+						var clickable = cand.closest('a[href*="/notebook/"], [role="button"], button, mat-card, tr, project-button, [class*="card"], [class*="item"]') || cand;
+						dispatchClick(clickable);
+						return { success: true, method: 'fallback' };
+					}
+				}
+
+				return { success: false, error: 'Notebook not found: ' + targetTitle };
+			})();
+		`);
+
+		if (!clickResult?.success) {
+			console.warn('[Star NotebookLM] Failed to click notebook element:', clickResult?.error || selected.title);
+		}
+
+		const navigatedId = await this.waitForNotebookNavigation(view, null, 10000);
+		return navigatedId;
+	}
+
+	private async createNewNotebookFromHomeAndWait(view: NotebookLMView): Promise<string | null> {
+		if (!view.webview) return null;
+
+		// 새 노트북 만들기 버튼 클릭
+		await view.webview.executeJavaScript(`
+			(function() {
+				var buttons = document.querySelectorAll('button');
+				for (var i = 0; i < buttons.length; i++) {
+					var btn = buttons[i];
+					var text = (btn.textContent || '').toLowerCase();
+					if (text.includes('만들기') || text.includes('create')) {
+						btn.click();
+						return true;
+					}
+				}
+				return false;
+			})();
+		`);
+
+		const createdId = await this.waitForNotebookNavigation(view, null, 10000);
+		await this.delay(800);
+
+		// 새 노트북이 생성되면 자동으로 소스 추가 다이얼로그가 열림
+		// 이 다이얼로그를 닫고 API로 직접 소스 추가
+		await view.webview.executeJavaScript(`
+			(function() {
+				var closeButtons = document.querySelectorAll('button[aria-label="닫기"], button[aria-label="Close"], mat-dialog-container button.close-button, .mat-mdc-dialog-container button[mat-dialog-close], mat-bottom-sheet-container button.close-button');
+				for (var i = 0; i < closeButtons.length; i++) {
+					var btn = closeButtons[i];
+					if (btn.offsetParent !== null) {
+						btn.click();
+						return { success: true, method: 'closeButton' };
+					}
+				}
+
+				var backdrop = document.querySelector('.cdk-overlay-backdrop, .mat-mdc-dialog-container + .cdk-overlay-backdrop');
+				if (backdrop) {
+					backdrop.click();
+					return { success: true, method: 'backdrop' };
+				}
+
+				document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+				return { success: true, method: 'escape' };
+			})();
+		`);
+
+		await this.delay(500);
+		return createdId;
 	}
 
 	// 배치용 노트북 선택 모달 표시
@@ -662,7 +925,7 @@ export default class StarNotebookLMPlugin extends Plugin {
 			this,
 			notebooks,
 			t('notice.preparingNotes', { count: notes.length }),  // 제목에 개수 표시
-			async (selected: any) => {
+			async (selected: NotebookInfo | null) => {
 				const view = this.getNotebookLMView();
 
 				if (selected) {
@@ -670,125 +933,16 @@ export default class StarNotebookLMPlugin extends Plugin {
 					new Notice(t('notice.sendingNotes', { title: selected.title, count: notes.length }));
 
 					if (view && view.webview) {
-						if (selected.url) {
-							// URL이 있으면 직접 이동
-							view.webview.loadURL(selected.url);
-						} else {
-							// viewType에 따라 다른 클릭 방식 사용
-							await view.webview.executeJavaScript(`
-								(function() {
-									const title = ${JSON.stringify(selected.title)};
-									const viewType = ${JSON.stringify(selected.viewType || 'table')};
-
-									// 방법 1: 테이블 행 클릭 (모바일 뷰)
-									if (viewType === 'table') {
-										const titleEls = document.querySelectorAll('.project-table-title');
-										for (const el of titleEls) {
-											if (el.textContent.trim() === title) {
-												const row = el.closest('tr');
-												if (row) {
-													row.click();
-													return { success: true, method: 'table' };
-												}
-											}
-										}
-									}
-
-									// 방법 2: project-button 클릭 (PC 뷰 카드)
-									if (viewType === 'projectButton') {
-										const projectButtons = document.querySelectorAll('project-button.project-button');
-										for (const btn of projectButtons) {
-											const titleEl = btn.querySelector('span.project-button-title, .project-button-title');
-											if (titleEl && titleEl.textContent.trim() === title) {
-												const clickTarget = btn.querySelector('.primary-action-button, mat-card.project-button-card') || btn;
-												clickTarget.click();
-												return { success: true, method: 'projectButton' };
-											}
-										}
-									}
-
-									// 방법 3: mat-card 클릭 (PC 뷰)
-									if (viewType === 'matcard') {
-										const matCards = document.querySelectorAll('mat-card.project-button-card');
-										for (const card of matCards) {
-											const titleEl = card.querySelector('span.project-button-title, .project-button-title');
-											if (titleEl && titleEl.textContent.trim() === title) {
-												const clickTarget = card.querySelector('.primary-action-button') || card;
-												clickTarget.click();
-												return { success: true, method: 'matcard' };
-											}
-										}
-									}
-
-									// 방법 4: 제목 텍스트로 클릭 가능한 요소 찾기 (폴백)
-									const allElements = document.querySelectorAll('*');
-									for (const el of allElements) {
-										if (el.textContent.trim() === title &&
-											(el.tagName === 'H2' || el.tagName === 'H3' ||
-											 el.className.includes('title') || el.closest('[role="button"]'))) {
-											const clickable = el.closest('[role="button"], a, button, [class*="card"], [class*="item"], tr') || el;
-											clickable.click();
-											return { success: true, method: 'fallback' };
-										}
-									}
-
-									return { success: false, error: 'Notebook not found: ' + title };
-								})();
-							`);
-						}
-
-						// 페이지 로드 후 배치 소스 추가
-						setTimeout(() => {
-							this.addSourcesToNotebook(view, notes);
-						}, 3000);
+						const notebookId = await this.navigateToNotebook(view, selected);
+						await this.addSourcesToNotebook(view, notes, notebookId || undefined);
 					}
 				} else {
 					// 새 노트북 만들기
 					new Notice(t('notice.creatingNotebook'));
 
 					if (view && view.webview) {
-						// 새 노트북 만들기 버튼 클릭
-						await view.webview.executeJavaScript(`
-							(function() {
-								const buttons = document.querySelectorAll('button');
-								for (const btn of buttons) {
-									const text = (btn.textContent || '').toLowerCase();
-									if (text.includes('만들기') || text.includes('create')) {
-										btn.click();
-										return true;
-									}
-								}
-								return false;
-							})();
-						`);
-
-						// 새 노트북이 생성되면 자동으로 소스 추가 다이얼로그가 열림
-						// 이 다이얼로그를 닫고 API로 직접 소스 추가
-						setTimeout(async () => {
-							// 소스 추가 다이얼로그 닫기
-							await view.webview.executeJavaScript(`
-								(function() {
-									const closeButtons = document.querySelectorAll('button[aria-label="닫기"], button[aria-label="Close"], mat-dialog-container button.close-button, .mat-mdc-dialog-container button[mat-dialog-close], mat-bottom-sheet-container button.close-button');
-									for (const btn of closeButtons) {
-										if (btn.offsetParent !== null) {
-											btn.click();
-											return { success: true, method: 'closeButton' };
-										}
-									}
-									const backdrop = document.querySelector('.cdk-overlay-backdrop, .mat-mdc-dialog-container + .cdk-overlay-backdrop');
-									if (backdrop) {
-										backdrop.click();
-										return { success: true, method: 'backdrop' };
-									}
-									document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
-									return { success: true, method: 'escape' };
-								})();
-							`);
-
-							// 다이얼로그 닫힌 후 배치 소스 추가
-							await this.delay(500);
-							this.addSourcesToNotebook(view, notes);
-						}, 3500);
+						const createdId = await this.createNewNotebookFromHomeAndWait(view);
+						await this.addSourcesToNotebook(view, notes, createdId || undefined);
 					}
 				}
 			}
@@ -797,7 +951,7 @@ export default class StarNotebookLMPlugin extends Plugin {
 	}
 
 	// 배치 소스 추가 메서드
-	async addSourcesToNotebook(view: NotebookLMView, notes: NoteData[]) {
+	async addSourcesToNotebook(view: NotebookLMView, notes: NoteData[], targetNotebookId?: string) {
 		const total = notes.length;
 		let success = 0;
 		let failed = 0;
@@ -807,7 +961,7 @@ export default class StarNotebookLMPlugin extends Plugin {
 			new Notice(t('notice.batchProgress', { current: i + 1, total, title: note.title }));
 
 			try {
-				await this.addSourceToNotebook(view, note);
+				await this.addSourceToNotebook(view, note, targetNotebookId);
 				success++;
 			} catch (error) {
 				console.error(`[Star NotebookLM] Failed to add ${note.title}:`, error);
@@ -866,14 +1020,16 @@ export default class StarNotebookLMPlugin extends Plugin {
 
 				// AT 토큰 추출
 				var atToken = null;
-				var scripts = document.querySelectorAll('script');
-				for (var i = 0; i < scripts.length; i++) {
-					var text = scripts[i].textContent || '';
-					var match = text.match(/"SNlM0e":"([^"]+)"/);
-					if (match) { atToken = match[1]; break; }
-				}
-				if (!atToken && window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
+				if (window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
 					atToken = window.WIZ_global_data.SNlM0e;
+				}
+				if (!atToken) {
+					var scripts = document.querySelectorAll('script');
+					for (var i = 0; i < scripts.length; i++) {
+						var text = scripts[i].textContent || '';
+						var match = text.match(/"SNlM0e":"([^"]+)"/);
+						if (match) { atToken = match[1]; break; }
+					}
 				}
 
 				if (!atToken) {
@@ -900,25 +1056,49 @@ export default class StarNotebookLMPlugin extends Plugin {
 						if (xhr.status === 200 && text.includes('wrb.fr')) {
 							// batchexecute 응답 파싱
 							var notebooks = [];
-							// ")]}\n" 접두사 제거 후 파싱
-							var lines = text.split('\\n');
+							var seenIds = new Set();
+							var uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+							// ")]}\\n" 접두사 제거 후 파싱
+							var lines = text.split(/\\r?\\n/);
 							for (var i = 0; i < lines.length; i++) {
+								var line = lines[i].trim();
+								if (!line) continue;
 								try {
-									var parsed = JSON.parse(lines[i]);
-									if (Array.isArray(parsed) && parsed[0] && parsed[0][0] === 'wrb.fr') {
-										var innerData = JSON.parse(parsed[0][2]);
-										// innerData[0]이 노트북 목록 배열
-										if (Array.isArray(innerData) && Array.isArray(innerData[0])) {
-											innerData[0].forEach(function(nb) {
-												if (nb && nb[0]) {
-													notebooks.push({
-														id: nb[0],
-														title: (nb[1] || nb[2] || 'Untitled').toString(),
-														url: 'https://notebooklm.google.com/notebook/' + nb[0],
-														viewType: 'rpc'
+									var parsed = JSON.parse(line);
+									if (Array.isArray(parsed)) {
+										for (var c = 0; c < parsed.length; c++) {
+											var chunk = parsed[c];
+											if (Array.isArray(chunk) && chunk[0] === 'wrb.fr' && typeof chunk[2] === 'string') {
+												var innerData = JSON.parse(chunk[2]);
+												// innerData[0]이 노트북 목록 배열
+												if (Array.isArray(innerData) && Array.isArray(innerData[0])) {
+													innerData[0].forEach(function(nb) {
+														if (!Array.isArray(nb)) return;
+														var id = null;
+														var title = 'Untitled';
+
+														if (typeof nb[2] === 'string' && uuidRe.test(nb[2])) {
+															id = nb[2];
+															title = (typeof nb[0] === 'string' && nb[0].trim()) ? nb[0].trim() : 'Untitled';
+														} else if (typeof nb[0] === 'string' && uuidRe.test(nb[0])) {
+															id = nb[0];
+															title = (typeof nb[1] === 'string' && nb[1].trim())
+																? nb[1].trim()
+																: ((typeof nb[2] === 'string' && nb[2].trim()) ? nb[2].trim() : 'Untitled');
+														}
+
+														if (id && !seenIds.has(id)) {
+															seenIds.add(id);
+															notebooks.push({
+																id: id,
+																title: title,
+																url: 'https://notebooklm.google.com/notebook/' + id,
+																viewType: 'rpc'
+															});
+														}
 													});
 												}
-											});
+											}
 										}
 									}
 								} catch(e) {}
@@ -971,6 +1151,23 @@ export default class StarNotebookLMPlugin extends Plugin {
 			(function() {
 				var notebooks = [];
 				var seen = new Set();
+				function normalizeTitle(str) {
+					return (str || '').replace(/\\s+/g, ' ').trim();
+				}
+				function extractLinkInfo(container) {
+					var linkEl = container.querySelector('a[href*="/notebook/"]');
+					if (!linkEl && container.closest) {
+						linkEl = container.closest('a[href*="/notebook/"]');
+					}
+					if (!linkEl) return null;
+					var href = linkEl.getAttribute('href') || '';
+					var match = href.match(/\\/notebook\\/([^/\\?]+)/);
+					if (!match) return null;
+					return {
+						id: match[1],
+						url: 'https://notebooklm.google.com/notebook/' + match[1]
+					};
+				}
 
 				// 방법 1: project-table (모바일/좁은 화면)
 				var table = document.querySelector('table.project-table');
@@ -979,10 +1176,17 @@ export default class StarNotebookLMPlugin extends Plugin {
 					rows.forEach(function(row, index) {
 						var titleEl = row.querySelector('.project-table-title, [class*="table-title"]');
 						if (titleEl) {
-							var title = titleEl.textContent.trim();
-							if (title && !seen.has(title)) {
-								seen.add(title);
-								notebooks.push({ id: 'row-' + index, title: title, url: '', viewType: 'table' });
+							var title = normalizeTitle(titleEl.textContent);
+							var linkInfo = extractLinkInfo(row);
+							var key = linkInfo ? linkInfo.id : title;
+							if (title && !seen.has(key)) {
+								seen.add(key);
+								notebooks.push({
+									id: linkInfo ? linkInfo.id : 'row-' + index,
+									title: title,
+									url: linkInfo ? linkInfo.url : '',
+									viewType: 'table'
+								});
 							}
 						}
 					});
@@ -994,10 +1198,17 @@ export default class StarNotebookLMPlugin extends Plugin {
 					projectButtons.forEach(function(btn, index) {
 						var titleEl = btn.querySelector('span.project-button-title, .project-button-title');
 						if (titleEl) {
-							var title = titleEl.textContent.trim();
-							if (title && !seen.has(title) && !title.includes('새 노트') && !title.includes('만들기')) {
-								seen.add(title);
-								notebooks.push({ id: 'projectbtn-' + index, title: title, url: '', viewType: 'projectButton' });
+							var title = normalizeTitle(titleEl.textContent);
+							var linkInfo = extractLinkInfo(btn);
+							var key = linkInfo ? linkInfo.id : title;
+							if (title && !seen.has(key) && !title.includes('새 노트') && !title.includes('만들기') && title.toLowerCase() !== 'create new notebook') {
+								seen.add(key);
+								notebooks.push({
+									id: linkInfo ? linkInfo.id : 'projectbtn-' + index,
+									title: title,
+									url: linkInfo ? linkInfo.url : '',
+									viewType: 'projectButton'
+								});
 							}
 						}
 					});
@@ -1010,11 +1221,11 @@ export default class StarNotebookLMPlugin extends Plugin {
 						var match = href.match(/\\/notebook\\/([^/\\?]+)/);
 						if (match && !seen.has(match[1])) {
 							seen.add(match[1]);
-							var title = el.textContent.trim() || 'Untitled notebook';
+							var title = normalizeTitle(el.textContent) || 'Untitled notebook';
 							if (!title.includes('새 노트') && !title.includes('만들기')) {
 								notebooks.push({
 									id: match[1], title: title,
-									url: 'https://notebooklm.google.com' + href, viewType: 'link'
+									url: 'https://notebooklm.google.com/notebook/' + match[1], viewType: 'link'
 								});
 							}
 						}
@@ -1029,7 +1240,7 @@ export default class StarNotebookLMPlugin extends Plugin {
 
 	// 노트북 선택 모달 표시
 	showNotebookModal(note: NoteData, notebooks: NotebookInfo[]) {
-		const modal = new NotebookSelectModal(this.app, this, notebooks, note.title, async (selected: any) => {
+		const modal = new NotebookSelectModal(this.app, this, notebooks, note.title, async (selected: NotebookInfo | null) => {
 			const view = this.getNotebookLMView();
 
 			if (selected) {
@@ -1037,132 +1248,16 @@ export default class StarNotebookLMPlugin extends Plugin {
 				new Notice(t('notice.movingToNotebook', { title: selected.title }));
 
 				if (view && view.webview) {
-					if (selected.url) {
-						// URL이 있으면 직접 이동
-						view.webview.loadURL(selected.url);
-					} else {
-						// viewType에 따라 다른 클릭 방식 사용
-						await view.webview.executeJavaScript(`
-							(function() {
-								const title = ${JSON.stringify(selected.title)};
-								const viewType = ${JSON.stringify(selected.viewType || 'table')};
-
-								// 방법 1: 테이블 행 클릭 (모바일 뷰)
-								if (viewType === 'table') {
-									const titleEls = document.querySelectorAll('.project-table-title');
-									for (const el of titleEls) {
-										if (el.textContent.trim() === title) {
-											const row = el.closest('tr');
-											if (row) {
-												row.click();
-												return { success: true, method: 'table' };
-											}
-										}
-									}
-								}
-
-								// 방법 2: project-button 클릭 (PC 뷰 카드)
-								if (viewType === 'projectButton') {
-									const projectButtons = document.querySelectorAll('project-button.project-button');
-									for (const btn of projectButtons) {
-										const titleEl = btn.querySelector('span.project-button-title, .project-button-title');
-										if (titleEl && titleEl.textContent.trim() === title) {
-											// mat-card 또는 primary-action-button 클릭
-											const clickTarget = btn.querySelector('.primary-action-button, mat-card.project-button-card') || btn;
-											clickTarget.click();
-											return { success: true, method: 'projectButton' };
-										}
-									}
-								}
-
-								// 방법 3: mat-card 클릭 (PC 뷰)
-								if (viewType === 'matcard') {
-									const matCards = document.querySelectorAll('mat-card.project-button-card');
-									for (const card of matCards) {
-										const titleEl = card.querySelector('span.project-button-title, .project-button-title');
-										if (titleEl && titleEl.textContent.trim() === title) {
-											const clickTarget = card.querySelector('.primary-action-button') || card;
-											clickTarget.click();
-											return { success: true, method: 'matcard' };
-										}
-									}
-								}
-
-								// 방법 4: 제목 텍스트로 클릭 가능한 요소 찾기 (폴백)
-								const allElements = document.querySelectorAll('*');
-								for (const el of allElements) {
-									if (el.textContent.trim() === title &&
-										(el.tagName === 'H2' || el.tagName === 'H3' ||
-										 el.className.includes('title') || el.closest('[role="button"]'))) {
-										// 클릭 가능한 부모 찾기
-										const clickable = el.closest('[role="button"], a, button, [class*="card"], [class*="item"], tr') || el;
-										clickable.click();
-										return { success: true, method: 'fallback' };
-									}
-								}
-
-								return { success: false, error: 'Notebook not found: ' + title };
-							})();
-						`);
-					}
-
-					// 페이지 로드 후 소스 추가
-					setTimeout(() => {
-						this.addSourceToNotebook(view, note);
-					}, 3000);
+					const notebookId = await this.navigateToNotebook(view, selected);
+					await this.addSourceToNotebook(view, note, notebookId || undefined);
 				}
 			} else {
 				// 새 노트북 만들기
 				new Notice(t('notice.creatingNotebook'));
 
 				if (view && view.webview) {
-					// 새 노트북 만들기 버튼 클릭
-					await view.webview.executeJavaScript(`
-						(function() {
-							const buttons = document.querySelectorAll('button');
-							for (const btn of buttons) {
-								const text = (btn.textContent || '').toLowerCase();
-								if (text.includes('만들기') || text.includes('create')) {
-									btn.click();
-									return true;
-								}
-							}
-							return false;
-						})();
-					`);
-
-					// 새 노트북이 생성되면 자동으로 소스 추가 다이얼로그가 열림
-					// 이 다이얼로그를 닫고 API로 직접 소스 추가
-					setTimeout(async () => {
-						// 소스 추가 다이얼로그 닫기 (X 버튼 또는 Escape)
-						await view.webview.executeJavaScript(`
-							(function() {
-								// 방법 1: 다이얼로그 닫기 버튼 클릭
-								const closeButtons = document.querySelectorAll('button[aria-label="닫기"], button[aria-label="Close"], mat-dialog-container button.close-button, .mat-mdc-dialog-container button[mat-dialog-close], mat-bottom-sheet-container button.close-button');
-								for (const btn of closeButtons) {
-									if (btn.offsetParent !== null) {
-										btn.click();
-										return { success: true, method: 'closeButton' };
-									}
-								}
-
-								// 방법 2: 백드롭 클릭
-								const backdrop = document.querySelector('.cdk-overlay-backdrop, .mat-mdc-dialog-container + .cdk-overlay-backdrop');
-								if (backdrop) {
-									backdrop.click();
-									return { success: true, method: 'backdrop' };
-								}
-
-								// 방법 3: Escape 키 전송
-								document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
-								return { success: true, method: 'escape' };
-							})();
-						`);
-
-						// 다이얼로그 닫힌 후 API로 소스 추가
-						await this.delay(500);
-						this.addSourceToNotebook(view, note);
-					}, 3500);
+					const createdId = await this.createNewNotebookFromHomeAndWait(view);
+					await this.addSourceToNotebook(view, note, createdId || undefined);
 				}
 			}
 		});
@@ -1198,14 +1293,16 @@ export default class StarNotebookLMPlugin extends Plugin {
 
 					// AT 토큰 추출
 					var atToken = null;
-					var scripts = document.querySelectorAll('script');
-					for (var i = 0; i < scripts.length; i++) {
-						var text = scripts[i].textContent || '';
-						var match = text.match(/"SNlM0e":"([^"]+)"/);
-						if (match) { atToken = match[1]; break; }
-					}
-					if (!atToken && window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
+					if (window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
 						atToken = window.WIZ_global_data.SNlM0e;
+					}
+					if (!atToken) {
+						var scripts = document.querySelectorAll('script');
+						for (var i = 0; i < scripts.length; i++) {
+							var text = scripts[i].textContent || '';
+							var match = text.match(/"SNlM0e":"([^"]+)"/);
+							if (match) { atToken = match[1]; break; }
+						}
 					}
 
 					if (!atToken) {
@@ -1232,14 +1329,26 @@ export default class StarNotebookLMPlugin extends Plugin {
 							if (xhr.status === 200 && text.includes('wrb.fr')) {
 								// 응답에서 새 노트북 ID 추출
 								var notebookId = null;
-								var lines = text.split('\\n');
+								var uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+								var lines = text.split(/\\r?\\n/);
 								for (var i = 0; i < lines.length; i++) {
+									var line = lines[i].trim();
+									if (!line) continue;
 									try {
-										var parsed = JSON.parse(lines[i]);
-										if (Array.isArray(parsed) && parsed[0] && parsed[0][0] === 'wrb.fr') {
-											var innerData = JSON.parse(parsed[0][2]);
-											if (innerData && innerData[0]) {
-												notebookId = innerData[0];
+										var parsed = JSON.parse(line);
+										if (Array.isArray(parsed)) {
+											for (var c = 0; c < parsed.length; c++) {
+												var chunk = parsed[c];
+												if (Array.isArray(chunk) && chunk[0] === 'wrb.fr' && typeof chunk[2] === 'string') {
+													var innerData = JSON.parse(chunk[2]);
+													if (Array.isArray(innerData)) {
+														if (typeof innerData[2] === 'string' && uuidRe.test(innerData[2])) {
+															notebookId = innerData[2];
+														} else if (typeof innerData[0] === 'string' && uuidRe.test(innerData[0])) {
+															notebookId = innerData[0];
+														}
+													}
+												}
 											}
 										}
 									} catch(e) {}
@@ -1282,9 +1391,8 @@ export default class StarNotebookLMPlugin extends Plugin {
 				new Notice(t('notice.notebookCreated', { title: notebookTitle }));
 				// 새 노트북으로 이동 후 소스 추가
 				view.webview.loadURL('https://notebooklm.google.com/notebook/' + result.notebookId);
-				setTimeout(() => {
-					this.addSourceToNotebook(view, note);
-				}, 3000);
+				await this.waitForNotebookNavigation(view, result.notebookId, 10000);
+				await this.addSourceToNotebook(view, note, result.notebookId);
 			} else {
 				// RPC 실패 시 DOM 폴백
 				await this.createNewNotebookViaDOM(view, note);
@@ -1328,12 +1436,12 @@ export default class StarNotebookLMPlugin extends Plugin {
 	}
 
 	// 노트북에 소스 추가 (완전 자동화)
-	async addSourceToNotebook(view: NotebookLMView, note: NoteData) {
+	async addSourceToNotebook(view: NotebookLMView, note: NoteData, targetNotebookId?: string) {
 		if (!view.webview) return;
 
 		// 설정에 따라 방식 선택
 		if (this.settings.sourceAddMethod === 'api') {
-			await this.addSourceViaAPI(view, note);
+			await this.addSourceViaAPI(view, note, targetNotebookId);
 			return;
 		}
 
@@ -1343,35 +1451,31 @@ export default class StarNotebookLMPlugin extends Plugin {
 
 	// API 직접 호출 방식으로 소스 추가
 	// izAoDd RPC로 텍스트/URL 모두 지원!
-	async addSourceViaAPI(view: NotebookLMView, note: NoteData) {
+	async addSourceViaAPI(view: NotebookLMView, note: NoteData, targetNotebookId?: string) {
 		if (!view.webview) return;
 
 		// share_link가 있으면 URL 소스로 추가
 		if (note.shareLink) {
-			await this.addUrlSourceViaAPI(view, note);
+			await this.addUrlSourceViaAPI(view, note, targetNotebookId);
 			return;
 		}
 
 		// 텍스트 소스 API로 추가
-		await this.addTextSourceViaAPI(view, note);
+		await this.addTextSourceViaAPI(view, note, targetNotebookId);
 	}
 
-	// 텍스트 소스 API 추가 (izAoDd RPC) - nlm-py에서 검증된 페이로드
-	async addTextSourceViaAPI(view: NotebookLMView, note: NoteData) {
-		if (!view.webview) return;
+	private async getPageNotebookAndToken(view: NotebookLMView): Promise<{ notebookId: string | null; atToken: string | null }> {
+		if (!view.webview) return { notebookId: null, atToken: null };
+		return await view.webview.executeJavaScript(`
+			(function() {
+				const match = window.location.pathname.match(/\\/notebook\\/([^/]+)/);
+				const notebookId = match ? match[1] : null;
 
-		const title = note.title;
-		const content = note.content;
-		new Notice(t('notice.addingTextSource', { title }));
-
-		try {
-			// Step 1: 노트북 ID와 at 토큰 추출
-			const pageInfo = await view.webview.executeJavaScript(`
-				(function() {
-					const match = window.location.pathname.match(/\\/notebook\\/([^/]+)/);
-					const notebookId = match ? match[1] : null;
-
-					let atToken = null;
+				let atToken = null;
+				if (window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
+					atToken = window.WIZ_global_data.SNlM0e;
+				}
+				if (!atToken) {
 					const scripts = document.querySelectorAll('script');
 					for (const script of scripts) {
 						const text = script.textContent || '';
@@ -1381,18 +1485,28 @@ export default class StarNotebookLMPlugin extends Plugin {
 							break;
 						}
 					}
-					if (!atToken && window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
-						atToken = window.WIZ_global_data.SNlM0e;
-					}
+				}
 
-					return { notebookId, atToken };
-				})();
-			`);
+				return { notebookId, atToken };
+			})();
+		`);
+	}
 
+	// 텍스트 소스 API 추가 (izAoDd RPC) - nlm-py에서 검증된 페이로드
+	async addTextSourceViaAPI(view: NotebookLMView, note: NoteData, targetNotebookId?: string) {
+		if (!view.webview) return;
 
-			if (!pageInfo.notebookId) {
+		const title = note.title;
+		const content = note.content;
+		new Notice(t('notice.addingTextSource', { title }));
+
+		try {
+			// Step 1: 노트북 ID와 at 토큰 추출
+			const pageInfo = await this.getPageNotebookAndToken(view);
+			const resolvedNotebookId = (this.isRealNotebookId(targetNotebookId) ? targetNotebookId : null) || pageInfo.notebookId;
+
+			if (!resolvedNotebookId) {
 				new Notice(t('notice.selectNotebookFirst'));
-				await this.addSourceViaDOM(view, note);
 				return;
 			}
 
@@ -1421,8 +1535,8 @@ export default class StarNotebookLMPlugin extends Plugin {
 						return new TextDecoder('utf-8').decode(bytes);
 					}
 
-					var notebookId = "${pageInfo.notebookId}";
-					var atToken = "${pageInfo.atToken}";
+					var notebookId = ${JSON.stringify(resolvedNotebookId)};
+					var atToken = ${JSON.stringify(pageInfo.atToken)};
 					var title = decodeBase64UTF8("${encodedTitle}");
 					var content = decodeBase64UTF8("${encodedContent}");
 					var requestId = "${requestId}";
@@ -1512,38 +1626,17 @@ export default class StarNotebookLMPlugin extends Plugin {
 	}
 
 	// URL 소스 API 추가 (izAoDd RPC) - 테스트로 검증됨
-	async addUrlSourceViaAPI(view: NotebookLMView, note: NoteData) {
+	async addUrlSourceViaAPI(view: NotebookLMView, note: NoteData, targetNotebookId?: string) {
 		if (!view.webview || !note.shareLink) return;
 
 		new Notice(t('notice.addingUrlSource', { title: note.title }));
 
 		try {
 			// Step 1: 노트북 ID와 at 토큰 추출
-			const pageInfo = await view.webview.executeJavaScript(`
-				(function() {
-					const match = window.location.pathname.match(/\\/notebook\\/([^/]+)/);
-					const notebookId = match ? match[1] : null;
+			const pageInfo = await this.getPageNotebookAndToken(view);
+			const resolvedNotebookId = (this.isRealNotebookId(targetNotebookId) ? targetNotebookId : null) || pageInfo.notebookId;
 
-					let atToken = null;
-					const scripts = document.querySelectorAll('script');
-					for (const script of scripts) {
-						const text = script.textContent || '';
-						const tokenMatch = text.match(/"SNlM0e":"([^"]+)"/);
-						if (tokenMatch) {
-							atToken = tokenMatch[1];
-							break;
-						}
-					}
-					if (!atToken && window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
-						atToken = window.WIZ_global_data.SNlM0e;
-					}
-
-					return { notebookId, atToken };
-				})();
-			`);
-
-
-			if (!pageInfo.notebookId) {
+			if (!resolvedNotebookId) {
 				new Notice(t('notice.selectNotebookFirst'));
 				return;
 			}
@@ -1561,9 +1654,9 @@ export default class StarNotebookLMPlugin extends Plugin {
 			// API 호출 시작 (결과는 window 객체에 저장)
 			await view.webview.executeJavaScript(`
 				(function() {
-					var notebookId = "${pageInfo.notebookId}";
-					var atToken = "${pageInfo.atToken}";
-					var url = "${shareLink}";
+					var notebookId = ${JSON.stringify(resolvedNotebookId)};
+					var atToken = ${JSON.stringify(pageInfo.atToken)};
+					var url = ${JSON.stringify(shareLink)};
 					var requestId = "${requestId}";
 
 					window['__obsidian_result_' + requestId] = { pending: true };
@@ -2238,24 +2331,8 @@ export default class StarNotebookLMPlugin extends Plugin {
 			path: ''
 		};
 
-		// NotebookLM 뷰 열기
-		await this.openNotebookLMView();
-		const view = this.getNotebookLMView();
-
-		if (view && view.webview) {
-			// 노트북 목록 페이지로 이동
-			new Notice(t('notice.fetchingNotebooks'));
-			view.webview.loadURL('https://notebooklm.google.com');
-
-			// 페이지 로드 대기 후 노트북 목록 가져오고 모달 표시
-			setTimeout(async () => {
-				const notebooks = await this.getNotebooksFromWebview();
-				this.showNotebookModal(note, notebooks);
-			}, 3000);
-		} else {
-			// 웹뷰 없으면 바로 모달 표시
-			this.showNotebookModal(note, []);
-		}
+		const notebooks = await this.prepareAndFetchNotebooks(t('notice.fetchingNotebooks'));
+		this.showNotebookModal(note, notebooks);
 	}
 
 	addToQueue(note: NoteData) {
@@ -2275,6 +2352,7 @@ class NotebookLMView extends ItemView {
 	plugin: StarNotebookLMPlugin;
 	webviewEl: HTMLElement;
 	webview: any; // Electron webview
+	isDomReady: boolean = false;
 
 	constructor(leaf: WorkspaceLeaf, plugin: StarNotebookLMPlugin) {
 		super(leaf);
@@ -2326,8 +2404,10 @@ class NotebookLMView extends ItemView {
 		this.webview = this.webviewEl.querySelector('webview');
 
 		// webview 이벤트 리스너
+		this.isDomReady = false;
 		if (this.webview) {
 			this.webview.addEventListener('dom-ready', () => {
+				this.isDomReady = true;
 				this.injectScript();
 			});
 
@@ -2340,8 +2420,32 @@ class NotebookLMView extends ItemView {
 		}
 	}
 
+	async waitForDomReady(timeoutMs: number = 8000): Promise<boolean> {
+		if (!this.webview) return false;
+		if (this.isDomReady) return true;
+
+		return new Promise((resolve) => {
+			let settled = false;
+			const onReady = () => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				this.webview.removeEventListener('dom-ready', onReady);
+				resolve(true);
+			};
+			const timer = setTimeout(() => {
+				if (settled) return;
+				settled = true;
+				this.webview.removeEventListener('dom-ready', onReady);
+				resolve(this.isDomReady);
+			}, timeoutMs);
+
+			this.webview.addEventListener('dom-ready', onReady);
+		});
+	}
+
 	async onClose() {
-		// 정리 작업
+		this.isDomReady = false;
 	}
 
 	refresh() {
